@@ -1,0 +1,159 @@
+{{- /*
+Permanent per-cluster certificates on the hub. They are created once per cluster
+name and are deliberately NOT owned by the release: Let's Encrypt limits
+duplicate certificates, so destroying and recreating a cluster must reuse the
+issued certificate. A pre-install/pre-upgrade Job creates each Certificate only
+when it does not exist. Delete them by hand to renew or to change the SANs.
+*/ -}}
+{{- define "ensure-certs.hook" -}}
+helm.sh/hook: pre-install,pre-upgrade
+helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+helm.sh/hook-weight: "0"
+{{- end }}
+{{- $wildcardSecret := printf "default-ingress-certificate-%s" .Values.name }}
+{{- $base := .Values.clusterConfig.appsDomain }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: "ensure-certs-{{ .Values.name }}"
+  namespace: {{ .Values.namespace }}
+  annotations:
+    {{- include "ensure-certs.hook" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: "ensure-certs-{{ .Values.name }}"
+  namespace: policies
+  annotations:
+    {{- include "ensure-certs.hook" . | nindent 4 }}
+rules:
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificates"]
+    verbs: ["get", "create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: "ensure-certs-{{ .Values.name }}"
+  namespace: policies
+  annotations:
+    {{- include "ensure-certs.hook" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: "ensure-certs-{{ .Values.name }}"
+    namespace: {{ .Values.namespace }}
+roleRef:
+  kind: Role
+  name: "ensure-certs-{{ .Values.name }}"
+  apiGroup: rbac.authorization.k8s.io
+{{- if ne .Values.namespace "policies" }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: "ensure-certs-{{ .Values.name }}"
+  namespace: {{ .Values.namespace }}
+  annotations:
+    {{- include "ensure-certs.hook" . | nindent 4 }}
+rules:
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificates"]
+    verbs: ["get", "create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: "ensure-certs-{{ .Values.name }}"
+  namespace: {{ .Values.namespace }}
+  annotations:
+    {{- include "ensure-certs.hook" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: "ensure-certs-{{ .Values.name }}"
+    namespace: {{ .Values.namespace }}
+roleRef:
+  kind: Role
+  name: "ensure-certs-{{ .Values.name }}"
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: "ensure-certs-{{ .Values.name }}"
+  namespace: {{ .Values.namespace }}
+  annotations:
+    {{- include "ensure-certs.hook" . | nindent 4 }}
+data:
+  wildcard.yaml: |
+    apiVersion: cert-manager.io/v1
+    kind: Certificate
+    metadata:
+      name: {{ $wildcardSecret }}
+      namespace: policies
+    spec:
+      secretName: {{ $wildcardSecret }}
+      dnsNames:
+        - "*.apps.{{ $base }}"
+        - "*.{{ $base }}"
+        - "*.apicast-staging.{{ $base }}"
+        - "*.apicast-production.{{ $base }}"
+      issuerRef:
+        kind: ClusterIssuer
+        name: {{ .Values.certificateIssuer }}
+{{- if and .Values.oauthEndpointCertificateSecretName .Values.providerDomain }}
+  oauth.yaml: |
+    apiVersion: cert-manager.io/v1
+    kind: Certificate
+    metadata:
+      name: {{ .Values.oauthEndpointCertificateSecretName }}
+      namespace: {{ .Values.namespace }}
+    spec:
+      secretName: {{ .Values.oauthEndpointCertificateSecretName }}
+      dnsNames:
+        - "oauth-{{ .Values.name }}.{{ .Values.providerDomain }}"
+      issuerRef:
+        kind: ClusterIssuer
+        name: {{ .Values.certificateIssuer }}
+{{- end }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: "ensure-certs-{{ .Values.name }}"
+  namespace: {{ .Values.namespace }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    helm.sh/hook-weight: "1"
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      serviceAccountName: "ensure-certs-{{ .Values.name }}"
+      containers:
+        - name: ensure
+          image: {{ .Values.cliImage | quote }}
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -eu
+              for f in /certs/*.yaml; do
+                NAME=$(kubectl create --dry-run=client -f "$f" -o jsonpath='{.metadata.name}')
+                NS=$(kubectl create --dry-run=client -f "$f" -o jsonpath='{.metadata.namespace}')
+                if kubectl get certificate "$NAME" -n "$NS" >/dev/null 2>&1; then
+                  echo "certificate $NS/$NAME exists, left untouched"
+                else
+                  kubectl create -f "$f"
+                fi
+              done
+          volumeMounts:
+            - name: certs
+              mountPath: /certs
+      volumes:
+        - name: certs
+          configMap:
+            name: "ensure-certs-{{ .Values.name }}"

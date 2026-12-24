@@ -6,23 +6,22 @@ metadata:
 spec:
   autoscaling: {}
   configuration:
-    {{- if .Values.github }}
+    {{- if .Values.oidc }}
     oauth:
       identityProviders:
-      - github:
-          ca:
-            name: ""
-          clientID: {{ .Values.github.clientID }}
+      - openID:
+          claims:
+            groups:
+            - groups
+            preferredUsername:
+            - username
+          clientID: {{ .Values.oidc.clientID }}
           clientSecret:
-            name: "hcp-{{ .Values.name }}-github-oauth-idp"
-          hostname: ""
-          teams:
-          {{- range .Values.github.teams }}
-          - {{ . }}
-          {{- end }}
+            name: "hcp-{{ .Values.name }}-oidc-client"
+          issuer: {{ .Values.oidc.issuer }}
         mappingMethod: claim
-        name: github
-        type: GitHub
+        name: vault
+        type: OpenID
     {{- end }}
     {{- if not (eq .Values.oauthEndpointCertificateSecretName "") }}
     apiServer:
@@ -66,7 +65,9 @@ spec:
         subnet:
           id: {{ .Values.subnetID }}
         zone: {{ .Values.zone }}
-      endpointAccess: Public
+      endpointAccess: {{ .Values.endpointAccess }}
+      additionalAllowedPrincipals:
+      - {{ .Values.roles.controlPlaneOperator }}
       region: {{ .Values.region }}
       rolesRef:
         controlPlaneOperatorARN: {{ .Values.roles.controlPlaneOperator }}
@@ -106,21 +107,21 @@ spec:
   - service: Konnectivity
     servicePublishingStrategy:
       type: Route
-      {{- if .Values.providerDomain }}
+      {{- if and .Values.providerDomain (ne .Values.endpointAccess "Private") }}
       route:
         hostname: "konnectivity-{{ .Values.name }}.{{ .Values.providerDomain }}"
       {{- end }}
   - service: Ignition
     servicePublishingStrategy:
       type: Route
-      {{- if .Values.providerDomain }}
+      {{- if and .Values.providerDomain (ne .Values.endpointAccess "Private") }}
       route:
         hostname: "ignition-{{ .Values.name }}.{{ .Values.providerDomain }}"
       {{- end }}
   - service: OVNSbDb
     servicePublishingStrategy:
       type: Route
-      {{- if .Values.providerDomain }}
+      {{- if and .Values.providerDomain (ne .Values.endpointAccess "Private") }}
       route:
         hostname: "ovn-sbdb-{{ .Values.name }}.{{ .Values.providerDomain }}"
       {{- end }}
