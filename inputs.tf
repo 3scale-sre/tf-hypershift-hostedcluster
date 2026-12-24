@@ -1,4 +1,5 @@
 locals {
+  cluster_domain     = "${join("-", [var.environment, var.project, var.cluster])}.${data.aws_route53_zone.consumer.name}"
   name               = join("-", [var.environment, var.project, var.cluster])
   oidc_url           = format("%s.s3.%s.amazonaws.com/%s", var.oidc_bucket_name, data.aws_region.current.name, local.name)
   oidc_principal     = format("arn:aws:iam::%s:oidc-provider/%s", data.aws_caller_identity.current.account_id, local.oidc_url)

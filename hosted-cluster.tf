@@ -13,7 +13,7 @@ resource "helm_release" "hosted_cluster" {
       "namespace" : var.namespace
       "providerDomain" : var.provider_domain
       "publicDomain" : var.consumer_domain
-      "publicZoneID" : data.aws_route53_zone.consumer.id
+      "publicZoneID" : aws_route53_zone.public.zone_id
       "privateZoneID" : aws_route53_zone.private.id
       "oidcURL" : local.oidc_url
       "vpcID" : var.vpc_id
@@ -32,7 +32,10 @@ resource "helm_release" "hosted_cluster" {
       }
       "pullSecret" : "hypershift-pull-secret"
       "fipsEnabled" : var.fips_enabled
+      "endpointAccess" : var.endpoint_access
       "oauthEndpointCertificateSecretName" : var.oauth_endpoint_certificate_secret
+      "certificateIssuer" : var.certificate_issuer
+      "cliImage" : var.cli_image
       "sshKey" : "hypershift-ssh-key"
       "releaseImage" : var.release_image
       "workers" : {
@@ -47,6 +50,14 @@ resource "helm_release" "hosted_cluster" {
       "managedClusterExtraLabels" : var.managedcluster_extra_labels
       "tolerations" : var.tolerations
       "nodeSelector" : var.node_selector
+      "clusterConfig" : {
+        "appsDomain" : local.cluster_domain
+        "certManagerDomains" : [local.cluster_domain]
+        "clusterAdmins" : [for g in var.cluster_admins : { apiGroup = "rbac.authorization.k8s.io", kind = "Group", name = g }]
+        "clusterEditors" : [for g in var.cluster_editors : { apiGroup = "rbac.authorization.k8s.io", kind = "Group", name = g }]
+        "routerDefaultReplicas" : var.router_default_replicas
+        "vaultPath" : "kubernetes/${var.environment}-${var.project}/${var.cluster}"
+      }
     })
   ]
 
@@ -57,28 +68,27 @@ resource "helm_release" "hosted_cluster" {
 
   }
 
-  dynamic "set" {
-    for_each = (var.github_oauth_enabled ? ["apply"] : [])
+  dynamic "set_sensitive" {
+    for_each = (var.identity_provider == "vault_oidc" ? ["apply"] : [])
     content {
-      name  = "github.clientID"
-      value = jsondecode(module.github_oauth_idp[0].value)["clientID"]
+      name  = "oidc.clientSecret"
+      value = vault_identity_oidc_client.this[0].client_secret
     }
   }
 
   dynamic "set" {
-    for_each = (var.github_oauth_enabled ? ["apply"] : [])
+    for_each = (var.identity_provider == "vault_oidc" ? ["apply"] : [])
     content {
-      name  = "github.clientSecret"
-      value = jsondecode(module.github_oauth_idp[0].value)["clientSecret"]
+      name  = "oidc.clientID"
+      value = vault_identity_oidc_client.this[0].client_id
     }
   }
 
   dynamic "set" {
-    for_each = (var.github_oauth_enabled ? ["apply"] : [])
+    for_each = (var.identity_provider == "vault_oidc" ? ["apply"] : [])
     content {
-      name = "github.teams"
-      # helm has a very weird format for setting lists in its --set command line flag
-      value = "{${join(",", var.github_oauth_authorized_teams)}}"
+      name  = "oidc.issuer"
+      value = format("%s/v1/identity/oidc/provider/%s", var.vault_address, var.vault_oidc_provider)
     }
   }
 
@@ -90,7 +100,7 @@ resource "helm_release" "hosted_cluster" {
     }
   }
 
-  dynamic "set" {
+  dynamic "set_sensitive" {
     for_each = (var.deploy_vault_app_role ? ["apply"] : [])
     content {
       name  = "vault.secretID"
@@ -119,34 +129,43 @@ resource "helm_release" "hosted_cluster" {
     aws_iam_role_policy.openshift_image_registry,
     aws_iam_role.openshift_ingress,
     aws_iam_role_policy.openshift_ingress,
+    aws_iam_role_policy.aws_load_balancer_operator,
+    aws_iam_role_policy.aws_load_balancer_controller_cluster,
+    vault_kv_secret_v2.external_dns,
     aws_route53_zone.internal,
     aws_route53_zone.private,
+    aws_route53_zone.public,
+    aws_route53_record.delegation,
+    aws_security_group_rule.admin_ingress,
+    vault_identity_oidc_client.this,
+    vault_approle_auth_backend_role.this,
     aws_security_group.worker,
     random_bytes.etcd_encryption_key,
     null_resource.cleanup
   ]
 }
 
-module "awscli_provisioner" {
-  source  = "doximity/cli-provisioner/aws"
-  version = "1.0.0"
-}
-
+# Destroy-time safety net: removes what the cloud controllers created in AWS
+# (load balancers, security groups, registry bucket) and may leave behind when
+# the guest is unreachable during deletion. Requires the aws CLI on the machine
+# running terraform; it assumes cleanup_assume_role_arn when set.
 resource "null_resource" "cleanup" {
   # these `triggers` act as a "cache" of these dependent values, so that at destroy-time
   # they still exist and refer to the same thing they used to refer to when those resources
-  # existed (in case they are also being destroyed, or replaced, which is likely given this
-  # usage pattern)
+  # existed
   triggers = {
-    script       = module.awscli_provisioner.script
     cluster_name = local.name
+    role_arn     = var.cleanup_assume_role_arn
+    region       = data.aws_region.current.name
   }
 
   provisioner "local-exec" {
     when    = destroy
-    command = <<COMMAND
-      ${self.triggers.script}
-      ${path.module}/cleanup-orphan-aws-resources.sh ${self.triggers.cluster_name}
-    COMMAND
+    command = "${path.module}/cleanup-orphan-aws-resources.sh ${self.triggers.cluster_name}"
+    environment = {
+      CLEANUP_ROLE_ARN = self.triggers.role_arn
+      AWS_REGION       = self.triggers.region
+      AWS_PAGER        = ""
+    }
   }
 }

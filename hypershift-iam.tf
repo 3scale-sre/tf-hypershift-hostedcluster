@@ -2,6 +2,7 @@
 # OIDC Provider
 #
 resource "aws_iam_openid_connect_provider" "oidc" {
+  provider       = aws.consumer
   url            = format("https://%s", local.oidc_url)
   client_id_list = ["openshift"]
   # This value is hardcoded.
@@ -365,7 +366,8 @@ resource "aws_iam_role_policy" "control_plane_operator" {
         "ec2:RevokeSecurityGroupIngress",
         "ec2:RevokeSecurityGroupEgress",
         "ec2:DescribeSecurityGroups",
-        "ec2:DescribeVpcs"
+        "ec2:DescribeVpcs",
+        "ec2:DescribeSubnets"
       ],
       "Effect": "Allow",
       "Resource": "*"
@@ -453,6 +455,7 @@ resource "aws_iam_role_policy" "node_pool" {
         "ec2:DescribeSubnets",
         "ec2:DescribeVpcs",
         "ec2:DescribeVpcAttribute",
+        "ec2:DescribeDhcpOptions",
         "ec2:DescribeVolumes",
         "ec2:DetachInternetGateway",
         "ec2:DisassociateRouteTable",
@@ -647,7 +650,7 @@ resource "aws_iam_role_policy" "openshift_ingress" {
       ],
       "Effect": "Allow",
       "Resource": [
-        "${data.aws_route53_zone.consumer.arn}",
+        "${aws_route53_zone.public.arn}",
         "${aws_route53_zone.private.arn}"
       ]
     }

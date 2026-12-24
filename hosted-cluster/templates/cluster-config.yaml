@@ -1,0 +1,16 @@
+# Per-cluster configuration read by the ACM policies through hub templates
+# (fromConfigMap "policies" "<cluster>-config" "<key>"). Owned by the release,
+# so it is removed when the cluster is destroyed.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: "{{ .Values.name }}-config"
+  namespace: policies
+data:
+  apps-domain: {{ .Values.clusterConfig.appsDomain | quote }}
+  cert-manager-domains: {{ .Values.clusterConfig.certManagerDomains | toJson | quote }}
+  cluster-admins: {{ .Values.clusterConfig.clusterAdmins | toJson | quote }}
+  cluster-editors: {{ .Values.clusterConfig.clusterEditors | toJson | quote }}
+  node-tolerations: "{}"
+  router-default-replicas: {{ .Values.clusterConfig.routerDefaultReplicas | quote }}
+  vault-path: {{ .Values.clusterConfig.vaultPath | quote }}
