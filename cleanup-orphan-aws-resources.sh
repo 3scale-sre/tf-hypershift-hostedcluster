@@ -4,33 +4,48 @@ set -e
 
 function get_owned_elbsv1() {
   FILTER="$@"
+  local names
+  names=$(aws elb describe-load-balancers --query "LoadBalancerDescriptions[*].LoadBalancerName" --output text)
+  [[ -n "${names}" ]] || return 0
   aws elb describe-tags \
-    --load-balancer-names $(aws elb describe-load-balancers --query "LoadBalancerDescriptions[*].LoadBalancerName" --output text) \
+    --load-balancer-names ${names} \
     --query "TagDescriptions[?Tags[?${FILTER}]].LoadBalancerName" \
     --output text
 }
 
 function get_owned_elbsv2() {
   FILTER="$@"
+  local arns
+  arns=$(aws elbv2 describe-load-balancers --query "LoadBalancers[*].LoadBalancerArn" --output text)
+  [[ -n "${arns}" ]] || return 0
   aws elbv2 describe-tags \
-    --resource-arns $(aws elbv2 describe-load-balancers --query "LoadBalancers[*].LoadBalancerArn" --output text) \
+    --resource-arns ${arns} \
     --query "TagDescriptions[?Tags[?${FILTER}]].ResourceArn" \
     --output text
 }
 
 function get_owned_targetgroups() {
   FILTER="$@"
+  local arns
+  arns=$(aws elbv2 describe-target-groups --query "TargetGroups[*].TargetGroupArn" --output text)
+  [[ -n "${arns}" ]] || return 0
   aws elbv2 describe-tags \
-    --resource-arns $(aws elbv2 describe-target-groups --query "TargetGroups[*].TargetGroupArn" --output text) \
+    --resource-arns ${arns} \
     --query "TagDescriptions[?Tags[?${FILTER}]].ResourceArn" \
     --output text
 }
 
 function get_owned_sgs() {
-  aws ec2 describe-security-groups \
-    --filters Name=tag:kubernetes.io/cluster/${CLUSTER_NAME},Values=owned \
-    --query "SecurityGroups[*].GroupId" \
-    --output text
+  # security groups tagged by the cloud controller (kubernetes.io/cluster) and by
+  # the AWS load balancer controller (elbv2.k8s.aws/cluster)
+  {
+    aws ec2 describe-security-groups \
+      --filters Name=tag:kubernetes.io/cluster/${CLUSTER_NAME},Values=owned \
+      --query "SecurityGroups[*].GroupId" --output text
+    aws ec2 describe-security-groups \
+      --filters Name=tag:elbv2.k8s.aws/cluster,Values=${CLUSTER_NAME} \
+      --query "SecurityGroups[*].GroupId" --output text
+  } | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//'
 }
 
 function get_owned_default_sg() {
@@ -45,6 +60,7 @@ function delete_owned_s3_buckets() {
     result=$(aws s3api get-bucket-tagging --bucket ${bucket} --query "TagSet[?Key == 'kubernetes.io/cluster/${CLUSTER_NAME}'] | [0].Value")
     if [[ "$result" == '"owned"' ]]; then
       echo "Deleting ${bucket}"
+      aws s3 rm "s3://${bucket}" --recursive --only-show-errors
       aws s3api delete-bucket --bucket ${bucket}
     fi
   done
@@ -58,6 +74,14 @@ function delete_list_of_resources() {
     eval "${AWSCMD} ${RESOURCE}"
   done
 }
+
+command -v aws >/dev/null || { echo "aws CLI not found"; exit 1; }
+
+if [[ -n "${CLEANUP_ROLE_ARN:-}" ]]; then
+  eval "$(aws sts assume-role --role-arn "${CLEANUP_ROLE_ARN}" --role-session-name hostedcluster-cleanup \
+    --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text |
+    awk '{print "export AWS_ACCESS_KEY_ID="$1" AWS_SECRET_ACCESS_KEY="$2" AWS_SESSION_TOKEN="$3}')"
+fi
 
 test -n "${1}" || (echo "You must provide the cluster name as first arg" && exit -1)
 CLUSTER_NAME=${1}
@@ -86,6 +110,15 @@ if [[ -n "${TARGET_GROUPs}" ]]; then
   delete_list_of_resources "TargetGroup" "aws elbv2 delete-target-group --target-group-arn" "${TARGET_GROUPs}"
 fi
 while [[ -n "$(get_owned_targetgroups ${FILTER})" ]]; do sleep 10; done
+
+# VPC endpoints (a failed PrivateLink attempt leaves a rejected endpoint behind)
+VPCEs=$(aws ec2 describe-vpc-endpoints --filters Name=tag:kubernetes.io/cluster/${CLUSTER_NAME},Values=owned --query "VpcEndpoints[*].VpcEndpointId" --output text)
+if [[ -n "${VPCEs}" ]]; then
+  echo "Deleting VPC endpoints: ${VPCEs}"
+  aws ec2 delete-vpc-endpoints --vpc-endpoint-ids ${VPCEs} >/dev/null
+  # their network interfaces keep the security groups in use until they are gone
+  while [[ -n "$(aws ec2 describe-vpc-endpoints --vpc-endpoint-ids ${VPCEs} --query "VpcEndpoints[?State!='deleted'].VpcEndpointId" --output text 2>/dev/null)" ]]; do sleep 10; done
+fi
 
 # Security groups
 SGs=$(get_owned_default_sg)
